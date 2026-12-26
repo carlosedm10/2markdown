@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
 import shutil
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +45,9 @@ def convert_ereader(path: Path) -> str:
 def _html_to_markdown(html: str) -> str:
     from markdownify import markdownify
 
-    return markdownify(html, heading_style="ATX").strip()
+    # Without this the XML declaration and <title> leak into the text.
+    body = re.search(r"<body[^>]*>(.*)</body\s*>", html, re.IGNORECASE | re.DOTALL)
+    return markdownify(body.group(1) if body else html, heading_style="ATX").strip()
 
 
 def _extract_html_title(html: str) -> str:
@@ -54,6 +60,110 @@ def _extract_html_title(html: str) -> str:
         return ""
     title = re.sub(r"<[^>]+>", "", match.group(1))
     return title.strip()
+
+
+_HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+# Headings can only go before one of these; the outermost match wins, so an
+# anchor inside a list item or table cell never splits the list or the table.
+_BLOCK_TAGS = frozenset(
+    {*_HEADING_TAGS, "p", "ul", "ol", "dl", "table", "blockquote", "figure", "pre"}
+)
+
+
+@dataclass(frozen=True)
+class _TocEntry:
+    title: str
+    fragment: str
+    depth: int  # 1 = top level
+
+
+def _iter_toc(nodes: object, depth: int = 1) -> Iterator[tuple[str, str, int]]:
+    """Yield (title, href, depth) from ebooklib's nested TOC, in reading order."""
+    for node in nodes or ():
+        entry, children = node if isinstance(node, tuple) else (node, ())
+        title = " ".join((getattr(entry, "title", "") or "").split())
+        href = getattr(entry, "href", "") or ""
+        if title and href:
+            yield title, href, depth
+        yield from _iter_toc(children, depth + 1)
+
+
+def _toc_by_document(toc: object) -> dict[str, list[_TocEntry]]:
+    """Group TOC entries by the spine document they point into."""
+    grouped: dict[str, list[_TocEntry]] = {}
+    for title, href, depth in _iter_toc(toc):
+        name, _, fragment = href.partition("#")
+        key = posixpath.normpath(unquote(name))
+        grouped.setdefault(key, []).append(_TocEntry(title, unquote(fragment), depth))
+    return grouped
+
+
+def _title_key(text: str) -> str:
+    # Spaces are ignored: small caps split words ("P<span>RÓLOGO</span>").
+    return "".join(text.split()).casefold()
+
+
+def _insert_toc_heading(soup, root, entry: _TocEntry):
+    """Insert the entry's heading at its anchor, or at the document start."""
+    heading = soup.new_tag(f"h{min(6, entry.depth + 1)}")
+    heading.string = entry.title
+    anchor = None
+    if entry.fragment:
+        anchor = root.find(id=entry.fragment) or root.find(
+            "a", attrs={"name": entry.fragment}
+        )
+    if anchor is None or anchor is root:
+        return heading, None
+    target = anchor
+    for parent in anchor.parents:
+        if parent is root:
+            break
+        if parent.name in _BLOCK_TAGS:
+            target = parent
+    target.insert_before(heading)
+    return heading, target
+
+
+def _epub_document_to_markdown(
+    html: str, entries: list[_TocEntry], depth: int
+) -> tuple[str, int]:
+    """Convert one spine document, titling it from the TOC.
+
+    ``depth`` is the TOC depth still open from earlier documents. The document's
+    own headings are nested below the TOC entry they fall under, so ``##`` always
+    means a top-level TOC chapter. Returns the markdown and the depth left open.
+    """
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    root = soup.body or soup
+    toc_headings: dict[int, _TocEntry] = {}
+    at_start = []
+    for entry in entries:
+        heading, target = _insert_toc_heading(soup, root, entry)
+        toc_headings[id(heading)] = entry
+        if target is None:
+            at_start.append(heading)
+    for heading in reversed(at_start):
+        root.insert(0, heading)
+
+    pending_title = ""
+    for heading in root.find_all(_HEADING_TAGS):
+        entry = toc_headings.get(id(heading))
+        if entry is not None:
+            depth = entry.depth
+            pending_title = _title_key(entry.title)
+            continue
+        if pending_title and _title_key(heading.get_text()) == pending_title:
+            # The book prints the title the TOC just gave us; keep only its images.
+            for image in heading.find_all("img"):
+                heading.insert_before(image.extract())
+            heading.decompose()
+            pending_title = ""
+            continue
+        pending_title = ""
+        heading.name = f"h{min(6, depth + 1 + int(heading.name[1]))}"
+    return _html_to_markdown(str(root)), depth
 
 
 def _convert_epub(path: Path) -> str:
@@ -107,6 +217,8 @@ def _convert_epub(path: Path) -> str:
         if creators:
             parts.append(f"**{creators[0][0]}**")
 
+        toc = _toc_by_document(book.toc)
+        toc_depth = 0
         chapter_num = 0
         for item_id, _linear in book.spine:
             item = book.get_item_with_id(item_id)
@@ -114,6 +226,13 @@ def _convert_epub(path: Path) -> str:
                 continue
             chapter_num += 1
             html = item.get_content().decode("utf-8", errors="replace")
+            if toc:
+                # A document the TOC does not list continues the open chapter.
+                entries = toc.get(posixpath.normpath(item.file_name), [])
+                md, toc_depth = _epub_document_to_markdown(html, entries, toc_depth)
+                if md:
+                    parts.append(md)
+                continue
             md = _html_to_markdown(html)
             if not md:
                 continue
