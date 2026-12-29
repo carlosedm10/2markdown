@@ -22,7 +22,9 @@ These names repeat in config, CLI flags, the manifest, and frontmatter. They *ar
 ## How it's built
 
 ```
-CLI (twomarkdown.cli) → paths → processor → walker (optional zip explode, magic-byte suffix)
+CLI (twomarkdown.cli) or library (twomarkdown.api)
+                              ↓
+                    paths → processor → walker (optional zip explode, magic-byte suffix)
                               ↓
          iWork | e-reader | eml | xlsx | legacy Office | MarkItDown
                               ↓
@@ -113,6 +115,7 @@ CLI (twomarkdown.cli) → paths → processor → walker (optional zip explode, 
 - **OCR engine lives in `.ocr-mode`** — `make build` / `make build ollama` write that gitignored file instead of rewriting `twomarkdown/config.py`.
 - **iWork prefers `preview.pdf`, degrades to the raster preview** — no IWA parsers, Kreuzberg, or AppleScript in Docker. iCloud-synced bundles ship `preview.jpg` and no PDF, so those recover the first page only, under an explicit "vista previa parcial" banner telling the owner to export a PDF.
 - **Installable package is `twomarkdown`** — imports are `twomarkdown.*`; the CLI entry is `python -m twomarkdown.cli`.
+- **Library calls are serialised, not isolated** — `twomarkdown.convert` (`twomarkdown/api.py`) runs the normal batch (a temporary folder when the caller gave no `output=`), so there is one conversion path. Options are written into the config singletons and put back afterwards under one lock, because the engine reads those globals and keeps telemetry in another; it also takes the desktop server's `_ENGINE_LOCK` when that module is loaded. Threads are safe but not parallel. Library calls have no per-file timeout: the batch abandons a timed-out thread, which would outlive the lock.
 - **Settings in code, secrets in `.env`, OCR mode in `.ocr-mode`** — flags and tuning are Pydantic `BaseModel` defaults; `Secrets` is the only `BaseSettings` class.
 - **Human report in the export folder, machine trace in the repo** — HTML/PDF sit next to the markdown so you can open them with the files; `telemetry/` is for comparing methods (`make bench`) and finding bottlenecks, not for the document owner.
 - **Resident memory is arithmetic, not a count** — page transcription and figure captions used different local models, on the assumption that both could stay loaded. On a 48 GB machine that is 29.1 GB (qwen2.5vl:32b, a 20 GB file) plus 8.8 GB (qwen2.5vl:7b, a 5.6 GB file) against the ~36 GB macOS leaves the GPU, and the image encoder is what runs out: Ollama logs `kIOGPUCommandBufferCallbackErrorOutOfMemory` inside `clip_encode` and answers with a malformed completion (empty `role`) that pydantic-ai rejects. The arithmetic itself lives in one place, `twomarkdown/batch/gpu_memory.py`, shared by `batch/estimate.py`'s `_gpu_state` (the before-you-run UI check) and `agents/image_ocr.py`'s `effective_figure_model()` (the actual engine): each distinct local model's *installed file size* (from Ollama's own `/api/tags`, falling back to a per-parameter-count table for a model not yet pulled) scales by a measured `RESIDENT_FACTOR` (1.45 — the two ratios above, 29.1/20 ≈ 1.46 and 8.8/5.6 ≈ 1.57, rounded to just under the lower one) into a resident-GB estimate, summed and compared against `system.gpu_limit_gb()` (~75% of RAM on Apple Silicon). `effective_figure_model()` reuses the page model for figures *only* when the two are local, genuinely distinct, and their combined resident size would not fit — qwen2.5vl:7b OCR plus gemma3:4b figures (~13 GB together) stays two distinct models, each captioning with its own model, while 32b+7b (37 GB) still collapses onto the 32b page model. This replaced a blanket "two local models are blocked" rule that used to live only in the estimate, while the engine's own `effective_figure_model()` collapsed *any* local figure model onto the OCR model regardless of whether the pair would have fit — so the UI could say a pipeline "fits" while the engine silently ran figures on the OCR model anyway. A collapse now logs a warning and an `events.log` line ("Describir figuras usará ...: ... no cabe junto al OCR (X + Y > Z GB)") so the desktop app's live log shows the substitution. 32b+3b (~34 GB) fits but only just, so `/api/estimate` returns a `warning` instead (headroom under 3 GB); a single local model, however large, or the same model used twice, is never blocked — only two *distinct* local models can be, and only when their sum does not fit.
@@ -126,6 +129,6 @@ CLI (twomarkdown.cli) → paths → processor → walker (optional zip explode, 
 
 ## Where the details live
 
-- The code — `twomarkdown/cli.py`, `twomarkdown/batch/`, `twomarkdown/converter/`, `twomarkdown/agents/image_ocr.py`, `twomarkdown/telemetry/`.
+- The code — `twomarkdown/cli.py`, `twomarkdown/api.py`, `twomarkdown/batch/`, `twomarkdown/converter/`, `twomarkdown/agents/image_ocr.py`, `twomarkdown/telemetry/`.
 - Product how-to — [README.md](../README.md) (setup, formats, `twomarkdown/config.py`).
 - Agent skills — `.agents/skills/document-code`, `.agents/skills/makefile-operations`.
