@@ -145,9 +145,12 @@ rename a field, edit both in the same change.
 - **CORS.** The web UI's dev-server port is configurable (`make app
   APP_WEB_PORT=5180`), so `CORSMiddleware` in `twomarkdown/server/app.py`
   can't allow only the single hardcoded `http://localhost:5173` origin.
-  It uses `allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"`
-  instead — any `localhost`/`127.0.0.1` origin at any port is allowed, and
-  nothing else is.
+  It uses `security.ORIGIN_REGEX` instead — any
+  `localhost`/`127.0.0.1`/`[::1]` origin at any port is allowed, and nothing
+  else is.
+- **Loopback guard.** `server/security.py` refuses, over HTTP and websockets,
+  a `Host` that is not loopback (DNS rebinding) and a state-changing request
+  or websocket whose `Origin` is not. Vite binds `127.0.0.1` only.
 
 ## API contract
 
@@ -499,6 +502,8 @@ Model ids follow the engine's `"<provider>:<model>"` convention
   var name a key is stored under (`server/host.py` resolves that internally
   and writes/replaces only that one line in `.env`, same as
   `save_openai_key` always did; the raw key is never logged or echoed back).
+  Both routes also update the server's environment, so the change applies to
+  the next conversion without a restart.
   `POST` also runs one best-effort, provider-specific validation call
   (`server/host.py:probe_cloud_key`, ≤5s, off the request thread) —
   `"ok"`/`"invalid_key"`/`"out_of_credit"`/`"unknown"` (`unknown` for a

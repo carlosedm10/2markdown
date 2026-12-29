@@ -16,7 +16,9 @@ export default defineConfig({
     },
   },
   server: {
-    host: true,
+    // Loopback only: the /api proxy would hand the API, which has no login, to
+    // anyone who can reach this port.
+    host: "127.0.0.1",
     port: 5173,
     proxy: {
       "/api": {

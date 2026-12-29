@@ -92,9 +92,9 @@ CLI (twomarkdown.cli) → paths → processor → walker (optional zip explode, 
   + cwd, not by command name alone, so another checkout of this same repo
   is left alone) — for the case its own trap didn't run (a killed terminal,
   a crashed shell). The FastAPI server's CORS allow-list
-  (`twomarkdown/server/app.py`, `allow_origins=["http://localhost:5173"]`)
-  is still hardcoded to the default web port and does not yet follow
-  `APP_WEB_PORT` — see that file, which this app-side change does not own.
+  accepts any loopback origin, so it follows `APP_WEB_PORT`.
+- **The desktop API has no login, so it is loopback only** — uvicorn and Vite bind `127.0.0.1`, and `server/security.py` refuses a non-loopback `Host`, or a foreign `Origin` on anything that changes state.
+- **A saved cloud key takes effect at once, and `.env` beats the shell** — the app writes `.env` and `os.environ` together and drops cached agents; server startup loads `.env` over the shell so the saved key survives a restart. Deleting a key cannot remove a shell export for later restarts.
 - **Sibling output folder, not in-place overwrite** — avoids clobbering sources and makes skip-by-mtime possible.
 - **Zips become folders in the output tree** — members are staged under `.unzipped/` (not under the input path), then mirrored without that prefix so a zip is not a conversion unit. Only `*.zip` is exploded; EPUB and Office/iWork zip containers stay intact. Sniffing retries iCloud `EDEADLK` locks instead of aborting the batch.
 - **Magic bytes beat a lying extension** — a PNG named `Foto.pdf` is OCR'd as an image, not sent through the PDF pipeline.

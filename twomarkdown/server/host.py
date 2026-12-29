@@ -12,7 +12,6 @@ Nothing here talks to the engine; it's OS/filesystem plumbing:
   `choose folder` `with multiple selections allowed`, for the "Elegir
   archivos…"/"Elegir carpeta…" buttons on Convertir's empty state. Kept
   generic (one function, a `kind` argument) rather than two near-duplicates.
-  Not yet wired to an endpoint — see this function's own docstring.
 - `pull_ollama_model` reuses `scripts/ollama_host.py` (the same script
   `make build ollama` / `make process` already call) so there is exactly one
   place that knows how to drive the Ollama CLI.
@@ -32,13 +31,16 @@ Nothing here talks to the engine; it's OS/filesystem plumbing:
 from __future__ import annotations
 
 import logging
+import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Literal
 
 import httpx
+from dotenv import dotenv_values
 
 logger = logging.getLogger(__name__)
 
@@ -94,11 +96,6 @@ def pick_paths(kind: Literal["file", "folder"] = "folder") -> list[str] | None:
     Kept generic on purpose (one function, a `kind` argument) rather than a
     `pick_files`/`pick_folders` pair, so a caller can add the other kind of
     button without a second near-duplicate implementation here.
-
-    Not yet reachable from the frontend: `POST /api/pick-folder` (the only
-    picker endpoint today) lives in `server/app.py`, which this module does
-    not own — wiring a `POST /api/pick-paths` (or extending pick-folder's
-    response) that calls this is `app.py`'s change to make, not this one's.
     """
     if platform.system() != "Darwin":
         return None
@@ -180,12 +177,55 @@ def _invalidate_probe_caches() -> None:
         _models._cache = None
 
 
+def _sets_var(line: str, var_name: str) -> bool:
+    # Every spelling python-dotenv loads, so a delete cannot leave one behind.
+    name = re.escape(var_name)
+    return re.match(rf"\s*(export\s+)?('{name}'|{name})\s*=", line) is not None
+
+
+def _apply_env_var(var_name: str, value: str) -> None:
+    """Make a saved or removed key count now: pydantic-ai providers read
+    `os.environ`, and agents already built hold the key they were built with."""
+    from twomarkdown.agents import image_ocr, page_review
+
+    if value:
+        os.environ[var_name] = value
+    else:
+        os.environ.pop(var_name, None)
+    image_ocr.reset_agents()
+    page_review.reset_agents()
+
+
+def load_env_keys() -> None:
+    """Put the provider keys saved in `.env` into `os.environ` at startup,
+    whether or not direnv did.
+
+    `.env` wins over the shell, so a key saved in the app survives a restart.
+    A provider with no line (or a blank one) keeps whatever the shell exports.
+    """
+    from twomarkdown.server.models import CLOUD_PROVIDER_ENV_VARS
+
+    try:
+        saved = dotenv_values(_ENV_PATH, interpolate=False)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("load_env_keys: could not read .env: %s", type(exc).__name__)
+        return
+    for var_name in CLOUD_PROVIDER_ENV_VARS.values():
+        if value := saved.get(var_name):
+            os.environ[var_name] = value
+
+
 def _write_env_line(var_name: str, value: str) -> bool:
-    """Replace (or append) the `var_name="..."` line in `.env`, leaving every
-    other line untouched. Never logs `value`. Returns False only on an I/O
-    error — an empty/invalid value is still written and will simply fail the
-    next probe, same as a bad key pasted by hand."""
+    """Replace (or append) the `var_name="..."` line in `.env` and set it in
+    this process, leaving every other line untouched. Never logs `value`.
+    Returns False only on an I/O error — an empty/invalid value is still
+    written and will simply fail the next probe, same as a bad key pasted by
+    hand."""
     value = value.strip()
+    # No real key has these, and `load_env_keys` would read them back changed.
+    if any(c in "\"'\\" or not c.isprintable() for c in value):
+        logger.warning("_write_env_line(%s): refused an unusable value", var_name)
+        return False
     try:
         existing = _ENV_PATH.read_text(encoding="utf-8") if _ENV_PATH.is_file() else ""
     except OSError as exc:
@@ -193,14 +233,14 @@ def _write_env_line(var_name: str, value: str) -> bool:
         return False
 
     lines = existing.splitlines()
+    matches = [i for i, line in enumerate(lines) if _sets_var(line, var_name)]
+    # A later duplicate would win over the new value on the next load.
+    for i in reversed(matches[1:]):
+        del lines[i]
     new_line = f'{var_name}="{value}"'
-    replaced = False
-    for i, line in enumerate(lines):
-        if line.strip().startswith(f"{var_name}="):
-            lines[i] = new_line
-            replaced = True
-            break
-    if not replaced:
+    if matches:
+        lines[matches[0]] = new_line
+    else:
         lines.append(new_line)
 
     try:
@@ -208,6 +248,7 @@ def _write_env_line(var_name: str, value: str) -> bool:
     except OSError as exc:
         logger.warning("_write_env_line(%s): could not write .env: %s", var_name, exc)
         return False
+    _apply_env_var(var_name, value)
     return True
 
 
@@ -222,9 +263,7 @@ def _remove_env_line(var_name: str) -> bool:
         logger.warning("_remove_env_line(%s): could not read .env: %s", var_name, exc)
         return False
     lines = [
-        line
-        for line in existing.splitlines()
-        if not line.strip().startswith(f"{var_name}=")
+        line for line in existing.splitlines() if not _sets_var(line, var_name)
     ]
     try:
         _ENV_PATH.write_text(
@@ -233,6 +272,7 @@ def _remove_env_line(var_name: str) -> bool:
     except OSError as exc:
         logger.warning("_remove_env_line(%s): could not write .env: %s", var_name, exc)
         return False
+    _apply_env_var(var_name, "")
     return True
 
 

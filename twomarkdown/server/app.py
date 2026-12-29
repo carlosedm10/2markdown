@@ -35,6 +35,7 @@ from twomarkdown.server import (
     jobs,
     models,
     presets,
+    security,
     syncs,
     system,
 )
@@ -96,6 +97,8 @@ _active_ws: set[WebSocket] = set()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Before any sync can start a conversion that needs one.
+    host.load_env_keys()
     syncs.set_job_runner(_run_sync_job)
     syncs.start_all()
     yield
@@ -130,10 +133,12 @@ app = FastAPI(title="2markdown desktop server", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=security.ORIGIN_REGEX,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added last so it runs first, before anything reads the request.
+app.add_middleware(security.LoopbackGuard)
 
 # Inspections are cheap to redo and carry no state worth persisting, unlike
 # jobs/presets/syncs — an in-memory cache keyed by `inspect_id` is enough so

@@ -1,8 +1,13 @@
 """Shared pytest fixtures (Arrange helpers for batch/converter tests)."""
 
+import os
 from pathlib import Path
+from unittest import mock
 
 import pytest
+
+from twomarkdown.server import host, security
+from twomarkdown.server.models import CLOUD_PROVIDER_ENV_VARS
 
 # Minimal 1x1 PNG for image/OCR tests
 MINIMAL_PNG_BYTES = (
@@ -11,6 +16,19 @@ MINIMAL_PNG_BYTES = (
     b"\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N"
     b"\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """No test reads or writes the real `.env`, or leaks a key into the next."""
+    monkeypatch.setattr(host, "_ENV_PATH", tmp_path / ".env")
+    monkeypatch.setattr(
+        security, "EXTRA_ALLOWED_HOSTS", frozenset({"test", "testserver"})
+    )
+    with mock.patch.dict(os.environ):
+        for var_name in CLOUD_PROVIDER_ENV_VARS.values():
+            os.environ.pop(var_name, None)
+        yield
 
 
 @pytest.fixture

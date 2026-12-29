@@ -33,6 +33,14 @@ logger = logging.getLogger(__name__)
 # OpenAI client retries it, and the batch stalls at 0% CPU holding the vision permit.
 _local = threading.local()
 
+
+def reset_agents() -> None:
+    """Drop every thread's cached agents, which hold the API key they were
+    built with."""
+    global _local
+    _local = threading.local()
+
+
 # One permit per model for hosted providers, one shared permit for everything
 # local. Two local models are not genuinely concurrent: they share one GPU, and
 # overlapping requests make Ollama's OpenAI-compatible endpoint answer with a
@@ -431,7 +439,8 @@ def _provider_factory(provider_name: str):
 
 def get_image_ocr_agent() -> Agent[None, str]:
     """Page-transcription agent for the calling thread."""
-    agent = getattr(_local, "ocr_agent", None)
+    local = _local  # reset_agents() may swap it while we build
+    agent = getattr(local, "ocr_agent", None)
     if agent is None:
         model = infer_model(
             normalize_model_id(llm_config.vision_model),
@@ -443,13 +452,14 @@ def get_image_ocr_agent() -> Agent[None, str]:
             output_type=str,
             model_settings=_TRANSCRIBE_SETTINGS,
         )
-        _local.ocr_agent = agent
+        local.ocr_agent = agent
     return agent
 
 
 def get_figure_agent() -> Agent[None, str]:
     """Figure-description agent for the calling thread."""
-    agent = getattr(_local, "figure_agent", None)
+    local = _local  # reset_agents() may swap it while we build
+    agent = getattr(local, "figure_agent", None)
     if agent is None:
         model = infer_model(
             normalize_model_id(effective_figure_model()),
@@ -461,7 +471,7 @@ def get_figure_agent() -> Agent[None, str]:
             output_type=str,
             model_settings=_DESCRIBE_SETTINGS,
         )
-        _local.figure_agent = agent
+        local.figure_agent = agent
     return agent
 
 
