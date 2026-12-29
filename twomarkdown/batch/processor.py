@@ -706,7 +706,7 @@ def _inline_pdf_figures(
         cache = OcrCache(
             output_dir / ".2markdown-figure-cache",
             backend="figure",
-            model=llm_config.vision_model,
+            model=effective_figure_model(),
         )
 
     blocks_by_page: dict[int, list[str]] = {}
@@ -827,6 +827,8 @@ def _convert_one(
         body = f"{_incomplete_banner(source_path, timeout_budget)}\n{markdown}"
     content = (
         build_frontmatter(
+        from twomarkdown.agents.image_ocr import effective_figure_model
+
             source_path,
             input_dir,
             body,
