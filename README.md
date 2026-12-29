@@ -82,6 +82,21 @@ make build
 make process INPUT="$HOME/Documents/exams"
 ```
 
+## Python library
+
+The same engine runs in-process. The package is `twomarkdown` (`2markdown` is not a valid Python name); install it from a checkout with `pip install .`. Outside Docker you provide the native tools yourself (Tesseract, and LibreOffice for legacy Office files).
+
+```python
+import twomarkdown
+
+text = twomarkdown.convert("report.pdf")                 # markdown body, writes nothing
+text = twomarkdown.convert(data, suffix=".docx")         # bytes need suffix= or filename=
+text = twomarkdown.convert("report.pdf", output="out/")  # writes out/, returns the .md
+result = twomarkdown.convert("docs/")                    # writes docs_2markdown/, returns BatchResult
+```
+
+A single file that cannot be converted raises `twomarkdown.ConversionError`; in a folder it is counted in `BatchResult.failed_paths`. Options such as `ocr=False` or `ocr_backend="ollama"` apply to that call only. Calls are thread-safe but run one at a time, with no per-file timeout. Without `output=` there is no folder for PDF figures, so their image links are left out.
+
 ## Supported formats
 
 MarkItDown `[all]`: `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.xls`, `.html`, `.txt`, `.md`, `.csv`, `.json`, `.xml`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.tif`, `.tiff`, `.zip`, `.msg`, `.wav`, `.mp3`.

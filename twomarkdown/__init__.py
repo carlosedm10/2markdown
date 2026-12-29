@@ -27,3 +27,16 @@ try:
     _TqdmDefaultWriteLock.mp_lock = None
 except ImportError:  # pragma: no cover - tqdm is a hard dependency
     pass
+
+# The library API (`twomarkdown/api.py`). Resolved on first use so that
+# `import twomarkdown`, which every submodule import runs, stays light.
+_API_NAMES = ("BatchResult", "ConversionError", "convert")
+__all__ = list(_API_NAMES)
+
+
+def __getattr__(name: str):
+    if name in _API_NAMES:
+        from twomarkdown import api
+
+        return getattr(api, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
