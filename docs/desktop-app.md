@@ -35,7 +35,12 @@ rename a field, edit both in the same change.
   input→output→preset triple into an entry under `/api/syncs`, run as a
   background watcher. Each sync owns its own output folder and preset — this
   contract's `JobMode` therefore only defines `"once"`; a sync is not a job
-  mode, it is its own resource that creates `once` jobs as files appear.
+  mode, it is its own resource that creates `once` jobs as files appear. A sync
+  job holds only the new or changed sources (the manifest's skip rules) and never
+  overwrites an output that differs from what the converter wrote
+  (`output_checksum` in the manifest); an output of unknown origin, including one
+  written before that field existed, counts as edited. A sync has at most one run
+  in flight and one pending, and ignores events under its output folder.
 - **Time and cost, both, before converting, broken down per stage.** Cost is
   always USD, never EUR. `/api/estimate` returns both a total and a per-stage
   breakdown (`extract`/`ocr`/`figures`/`review`/`write`), each stage naming
@@ -541,8 +546,8 @@ Model ids follow the engine's `"<provider>:<model>"` convention
   regenerates that page's Markdown from scratch — anything a user typed and
   saved with `PUT .../pages/{n}` since that page's last conversion would
   otherwise vanish with no warning and no undo (see N10). The server tracks,
-  per job, which `(file_index, page)` pairs have such an unsaved-since-retry
-  edit (`server/jobs.py`'s `_Runtime.edited_pages`) and responds `409` with
+  per output file and on disk (`edited_pages.json` beside the job history, so it
+  survives a restart), which pages have such an edit, and responds `409` with
   `server.jobs.UnsavedPageEditError`'s message (naming the file and pages at
   risk) instead of retrying, unless `JobRetryRequest.confirm` is `true`. A
   whole-file retry (`page: null`) checks every page of that file, since it
@@ -557,13 +562,14 @@ Model ids follow the engine's `"<provider>:<model>"` convention
   body — everything else in the page's current slice is spliced back
   unchanged (`server/jobs.py`'s `_existing_page_context()`): whatever came
   before the `### OCR` heading (the `## Page N` heading itself, a native-text
-  chunk, or a line a user typed there), and whatever comes after the next
-  structural heading following it (a figure block, a table block, or another
-  section a saved edit added). Only text a user typed *inside* the OCR body
+  chunk, or a line a user typed there), and everything from the next figure,
+  table, `## Embedded images` or `## Document (MarkItDown)` heading onward. A
+  page with no `### OCR` heading keeps all its content and gains the section
+  before those blocks; a file with no page markers refuses a page retry (422). Only text a user typed *inside* the OCR body
   itself, with no heading of its own to anchor it, is genuinely lost — that
   region is what a fresh OCR pass regenerates by design. One gap remains:
   the warning still fires for every retry, including a page nobody ever
-  edited (`edited_pages` is set whenever a page is saved, not compared
+  edited (the page is recorded whenever it is saved, not compared
   against whether the save actually changed anything, and the server has no
   way to know a saved edit landed only in a region that would survive
   anyway) — a page whose draft still matches its last conversion could in

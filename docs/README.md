@@ -35,6 +35,7 @@ CLI (twomarkdown.cli) → paths → processor → walker (optional zip explode, 
 
 - **One file, one chance to fail.** The batch continues; the manifest stores the error.
 - **Skip is semantic, not just mtime.** Failed files retry; changing OCR engine reconverts.
+- **Never overwrite a human edit unasked.** Incremental (watched-folder) runs compare each output with the checksum the converter recorded for it.
 - **Host GPU, container CPU.** Tesseract lives in the image; Ollama stays on the host (`host.docker.internal`).
 - **Make is the contract.** Package, lint, and test recipes exist once; CI flips transport with `CI=true`.
 

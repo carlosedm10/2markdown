@@ -25,6 +25,9 @@ class FileRecord:
     checksum: str | None = None
     duration_ms: int | None = None
     char_count: int | None = None
+    # Hash of the Markdown the converter last wrote to `output`. A file that no
+    # longer matches was edited by someone, so a sync must not overwrite it.
+    output_checksum: str | None = None
 
 
 def _hash_file_bytes(path: Path, hasher: Any, *, remaining: int) -> int:
@@ -98,10 +101,10 @@ class Manifest:
             "files": {k: asdict(v) for k, v in self.records.items()},
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(payload, indent=2),
-            encoding="utf-8",
-        )
+        # Atomic: a sync reads this while another job may be writing it.
+        partial = self.path.with_name(f"{self.path.name}.tmp")
+        partial.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        partial.replace(self.path)
 
     def record(
         self,
@@ -114,20 +117,39 @@ class Manifest:
         checksum: str | None = None,
         duration_ms: int | None = None,
         char_count: int | None = None,
+        output_checksum: str | None = None,
     ) -> None:
         key = str(source.resolve())
         mtime = source.stat().st_mtime if source.exists() else None
+        output_path = str(output.resolve()) if output else None
+        # A skip or a failure writes no Markdown: keep what is known about the
+        # output written before, or it would look hand-edited from now on.
+        previous = self.records.get(key)
+        if output_checksum is None and previous is not None:
+            if output_path in (None, previous.output):
+                output_path = previous.output
+                output_checksum = previous.output_checksum
         self.records[key] = FileRecord(
             source=key,
             status=status,
             mtime=mtime,
             error=error,
-            output=str(output.resolve()) if output else None,
+            output=output_path,
             ocr_backend=ocr_backend,
             checksum=checksum,
             duration_ms=duration_ms,
             char_count=char_count,
+            output_checksum=output_checksum,
         )
+        self.save()
+
+    def note_output(self, source: Path, output: Path) -> None:
+        """Record that `output` now holds what the converter wrote for `source`."""
+        record = self.records.get(str(source.resolve()))
+        if record is None:
+            return
+        record.output = str(output.resolve())
+        record.output_checksum = file_checksum(output)
         self.save()
 
     def should_skip(
