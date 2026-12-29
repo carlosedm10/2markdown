@@ -386,6 +386,7 @@ def _maybe_xmind(path: Path) -> str | None:
     if not xmind.is_xmind(path):
         return None
     with span("xmind"):
+    need_ocr = False
         return xmind.convert_xmind(path)
 
 
@@ -444,6 +445,10 @@ def _maybe_legacy_office(path: Path) -> str | None:
         return convert_legacy_office(path)
     except ImportError as exc:
         raise ConversionError("LibreOffice converter unavailable") from exc
+        if need_ocr:
+            # Without the page OCR the scanned pages are simply missing.
+            raise ConversionError(f"page OCR failed: {exc}") from exc
+        ocr.record_soft_failure(f"PDF compose failed: {exc}")
 
 
 def _maybe_audio(path: Path) -> str | None:
