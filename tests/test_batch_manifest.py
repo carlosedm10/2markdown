@@ -75,6 +75,7 @@ class TestManifest:
             "checksum": None,
             "duration_ms": None,
             "char_count": None,
+            "output_checksum": None,
         }
 
         assert key in payload["files"]

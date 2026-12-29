@@ -8,18 +8,14 @@ startup) and does not survive the process exiting, so a change dropped into a
 watched folder while the desktop app itself is closed is only picked up once
 it starts again — not queued and replayed.
 
-Kept deliberately simple, per this task's own instruction, and the limits are
-part of that simplicity, not oversights:
+Each watcher has two threads: one only reads filesystem events, the other
+converts. So a sync has at most one run in flight and one pending, however many
+changes land meanwhile, and the last change is never dropped. Events under the
+output folder are ignored, or an output inside the input would loop.
 
-* **One conversion in flight per sync.** A `watchfiles` batch that lands while
-  the previous run for the same sync is still going is dropped, not queued —
-  the next batch (or the next `watchfiles` poll, since new/changed files
-  during that window are still on disk) picks up whatever is left.
-* **No cross-sync dedup.** Two syncs watching overlapping folders each start
-  their own job; nothing here notices the overlap.
-* **No debounce beyond `watchfiles`' own.** A burst of saves in the same
-  folder is already batched by `watchfiles` into one change-set per callback;
-  this module does not add a second debounce on top.
+Kept simple on purpose: **no cross-sync dedup** (two syncs watching
+overlapping folders each start their own job) and **no debounce** beyond
+`watchfiles`' own.
 """
 
 from __future__ import annotations
@@ -39,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 SYNCS_FILE = PRESETS_DIR / "syncs.json"
 
-JobRunner = Callable[[Sync], None]
+# Returns the thread to wait for, `False` when there was nothing to do, or `None`
+# when the work already finished.
+JobRunner = Callable[[Sync], object]
 _job_runner: JobRunner | None = None
 
 
@@ -54,22 +52,54 @@ def set_job_runner(runner: JobRunner) -> None:
     _job_runner = runner
 
 
+def _expand(path: str) -> str:
+    return str(Path(path).expanduser())
+
+
 class _Watcher:
-    """One background thread per enabled sync, driven by `watchfiles.watch`."""
+    """The threads of one enabled sync: watching and converting."""
 
     def __init__(self, sync: Sync) -> None:
-        self.sync = sync
+        self.sync = sync.model_copy(
+            update={"input": _expand(sync.input), "output": _expand(sync.output)}
+        )
+        self._output = Path(self.sync.output).resolve()
         self._stop = threading.Event()
-        self._run_lock = threading.Lock()
+        self._pending = threading.Event()
         self._thread = threading.Thread(
             target=self._loop, name=f"sync-{sync.id}", daemon=True
         )
+        self._worker = threading.Thread(
+            target=self._work, name=f"sync-run-{sync.id}", daemon=True
+        )
 
     def start(self) -> None:
+        self._worker.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._pending.set()  # wake the worker so it can exit
+
+    def notify(self) -> None:
+        """Something changed: run once more after whatever is running now."""
+        self._pending.set()
+
+    def _watches(self, change: object, path: str) -> bool:
+        from watchfiles import DefaultFilter
+
+        if Path(path).is_relative_to(self._output):
+            return False
+        return DefaultFilter()(change, path)
+
+    def _work(self) -> None:
+        while True:
+            self._pending.wait()
+            if self._stop.is_set():
+                return
+            # Cleared before running: a change during the run queues another.
+            self._pending.clear()
+            self._run_once()
 
     def join(self, timeout: float | None = None) -> None:
         """Wait for the watcher thread to actually exit.
@@ -83,6 +113,7 @@ class _Watcher:
         `stop_all()`/`_stop_watcher()` below always pair `stop()` with this.
         """
         self._thread.join(timeout=timeout)
+        self._worker.join(timeout=timeout)
 
     def _loop(self) -> None:
         try:
@@ -95,8 +126,10 @@ class _Watcher:
             logger.warning("Sync %s: input %s does not exist", self.sync.id, path)
             return
         try:
-            for _changes in watchfiles.watch(path, stop_event=self._stop):
-                self._run_once()
+            for _changes in watchfiles.watch(
+                path, stop_event=self._stop, watch_filter=self._watches
+            ):
+                self.notify()
         except Exception as exc:
             logger.warning("Sync %s watcher stopped: %s", self.sync.id, exc)
 
@@ -104,15 +137,18 @@ class _Watcher:
         if _job_runner is None:
             logger.debug("Sync %s: no job runner registered yet", self.sync.id)
             return
-        if not self._run_lock.acquire(blocking=False):
-            return  # a run is already in flight; the next batch picks up the rest
         try:
-            _job_runner(self.sync)
+            outcome = _job_runner(self.sync)
+            if outcome is False:
+                return
+            if isinstance(outcome, threading.Thread):
+                while outcome.is_alive():
+                    if self._stop.is_set():
+                        return
+                    outcome.join(timeout=0.2)
             record_run(self.sync.id)
         except Exception as exc:
             logger.warning("Sync %s job failed: %s", self.sync.id, exc)
-        finally:
-            self._run_lock.release()
 
 
 _lock = threading.Lock()

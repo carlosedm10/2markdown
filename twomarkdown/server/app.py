@@ -659,21 +659,27 @@ async def post_reveal(req: OpenPathRequest) -> OpenPathResponse:
 # ---------------------------------------------------------------------------
 
 
-def _run_sync_job(sync: Sync) -> None:
+def _run_sync_job(sync: Sync) -> object:
     """`syncs.py`'s job runner — kept here, not in `syncs.py`, so a watched
     folder starting a conversion goes through the exact same `jobs.create_job`
-    every other job does (preset resolution included)."""
+    every other job does (preset resolution included).
+
+    Returns the job's thread so the watcher waits for it, or ``False`` when
+    there was nothing to convert.
+    """
     preset = presets.get_preset(sync.preset_id)
     if preset is None:
         logger.warning("Sync %s: preset %s no longer exists", sync.id, sync.preset_id)
-        return
-    jobs.create_job(
+        return False
+    job = jobs.create_job(
         path=sync.input,
         inspect_id=None,
         output=sync.output,
         pipeline=preset.pipeline,
         mode="once",
+        only_changed=True,
     )
+    return jobs.job_thread(job.job_id) if job else False
 
 
 @app.get("/api/syncs")

@@ -57,6 +57,16 @@ class BatchResult:
     failed_paths: list[str] = field(default_factory=list)
     warn_paths: list[str] = field(default_factory=list)
     planned: list[str] = field(default_factory=list)
+    # Outputs left alone because someone edited them (see `is_user_edited`).
+    kept_paths: list[str] = field(default_factory=list)
+
+
+class OutputEditedError(ConversionError):
+    """The output was edited while its source converted; nothing was written."""
+
+
+class PartialOutputError(ConversionError):
+    """The conversion was interrupted after writing what it had."""
 
 
 def _source_relpath(source: Path, input_dir: Path, output_dir: Path) -> Path:
@@ -103,21 +113,130 @@ def plan_output_paths(
     Only the files that actually collide get the extension in their name, so the
     common case keeps the clean "Tema 1.md".
     """
-    grouped: dict[Path, list[Path]] = {}
+    grouped: dict[str, list[tuple[Path, Path]]] = {}
     for source in files:
         plain = _mirror_output_path(source, input_dir, output_dir)
-        grouped.setdefault(plain, []).append(source)
+        grouped.setdefault(str(plain).casefold(), []).append((source, plain))
 
     planned: dict[Path, Path] = {}
-    for plain, sources in grouped.items():
-        if len(sources) == 1:
-            planned[sources[0]] = plain
-            continue
-        for source in sources:
-            planned[source] = _mirror_output_path(
+    taken: set[str] = set()
+    for sources in grouped.values():
+        for source, target in sources:
+            if len(sources) > 1:
+                target = _mirror_output_path(
+                    source, input_dir, output_dir, disambiguate=True
+                )
+            # "a/x.txt" and the "x.txt" inside "a.zip" share even that name.
+            stem, number = target.stem, 2
+            while str(target).casefold() in taken:
+                target = target.with_name(f"{stem} ({number}).md")
+                number += 1
+            taken.add(str(target).casefold())
+            planned[source] = target
+    return planned
+
+
+def keep_recorded_outputs(
+    planned: dict[Path, Path],
+    manifest: Manifest,
+    input_dir: Path,
+    output_dir: Path,
+) -> dict[Path, Path]:
+    """Keep each source on the output it already has.
+
+    For incremental runs: a new "T.csv" beside an already converted "T.txt"
+    must not rename the latter's "T.md", nor take that name for itself.
+    """
+    output_dir = output_dir.resolve()
+    claimed = {r.output: key for key, r in manifest.records.items() if r.output}
+    kept: dict[Path, Path] = {}
+    for source, target in planned.items():
+        key = str(source.resolve())
+        record = manifest.records.get(key)
+        if record and record.output:
+            previous = Path(record.output)
+            if previous.is_relative_to(output_dir):
+                kept[source] = previous
+                continue
+        if claimed.get(str(target.resolve()), key) != key:
+            target = _mirror_output_path(
                 source, input_dir, output_dir, disambiguate=True
             )
-    return planned
+        kept[source] = target
+    return kept
+
+
+def is_user_edited(manifest: Manifest, source: Path, output_md: Path) -> bool:
+    """Whether `output_md` holds something the converter did not write.
+
+    An output of unknown origin counts as edited: losing a conversion is
+    recoverable, losing someone's text is not.
+    """
+    if not output_md.is_file():
+        return False
+    record = manifest.records.get(str(source.resolve()))
+    if record is None:
+        return True
+    if record.output == str(output_md.resolve()) and record.output_checksum:
+        return file_checksum(output_md) != record.output_checksum
+    return True
+
+
+def plan_job_outputs(
+    files: list[Path],
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    manifest: Manifest | None = None,
+) -> tuple[dict[Path, list[Path]], dict[Path, Path]]:
+    """`({source: what it converts to}, {file: output})` for a whole job.
+
+    ZIPs are expanded first, so their members are named against every other
+    file. ``manifest`` keeps sources on the outputs they already have.
+    """
+    input_dir = input_dir.resolve()
+    output_dir = output_dir.resolve()
+    members = {f: _expand_zips([f], input_dir, output_dir) for f in files}
+    everything = [m for group in members.values() for m in group]
+    planned = plan_output_paths(everything, input_dir, output_dir)
+    if manifest is not None:
+        planned = keep_recorded_outputs(planned, manifest, input_dir, output_dir)
+    for source in files:
+        planned.setdefault(source, _mirror_output_path(source, input_dir, output_dir))
+    return members, planned
+
+
+def pending_sources(
+    files: list[Path], input_dir: Path, output_dir: Path, *, backend: str
+) -> tuple[list[Path], dict[Path, Path]]:
+    """Which of `files` an incremental run has to convert, and every output.
+
+    Outputs are planned over all of `files`, so names do not depend on which
+    of them happen to have changed.
+    """
+    manifest = Manifest(output_dir.resolve() / ".2markdown-manifest.json")
+    members_of, planned = plan_job_outputs(
+        files, input_dir, output_dir, manifest=manifest
+    )
+
+    pending: list[Path] = []
+    for source in files:
+        for member in members_of[source]:
+            output_md = planned[member]
+            if manifest.should_skip(
+                member,
+                output_md,
+                skip_existing=True,
+                ocr_backend=backend,
+                checksum=file_checksum(member),
+            ):
+                continue
+            if is_user_edited(manifest, member, output_md):
+                logger.warning("Edited by hand, not overwriting: %s", output_md)
+                continue
+            pending.append(source)
+            break
+    return pending, planned
 
 
 def _unzip_dest(zip_path: Path, input_dir: Path, output_dir: Path) -> Path:
@@ -267,6 +386,7 @@ def _compose_pdf(
     _cancelled(cancel)
     engine = ocr_fn or _get_ocr_fn() or ocr.extract_text_with_tesseract
     ocr_pages: list[tuple[int, str]] = []
+    need_ocr = False
     close = False
     opened = doc
     if opened is None:
@@ -325,6 +445,10 @@ def _compose_pdf(
         raise
     except Exception as exc:
         logger.warning("PDF compose failed for %s: %s", source_path, exc)
+        if need_ocr:
+            # Without the page OCR the scanned pages are simply missing.
+            raise ConversionError(f"page OCR failed: {exc}") from exc
+        ocr.record_soft_failure(f"PDF compose failed: {exc}")
         return markdown, []
     finally:
         if close and opened is not None:
@@ -386,7 +510,6 @@ def _maybe_xmind(path: Path) -> str | None:
     if not xmind.is_xmind(path):
         return None
     with span("xmind"):
-    need_ocr = False
         return xmind.convert_xmind(path)
 
 
@@ -445,10 +568,6 @@ def _maybe_legacy_office(path: Path) -> str | None:
         return convert_legacy_office(path)
     except ImportError as exc:
         raise ConversionError("LibreOffice converter unavailable") from exc
-        if need_ocr:
-            # Without the page OCR the scanned pages are simply missing.
-            raise ConversionError(f"page OCR failed: {exc}") from exc
-        ocr.record_soft_failure(f"PDF compose failed: {exc}")
 
 
 def _maybe_audio(path: Path) -> str | None:
@@ -708,6 +827,8 @@ def _inline_pdf_figures(
     describe = figure_config.describe_figures_llm and llm_config.llm_enabled
     cache: OcrCache | None = None
     if describe:
+        from twomarkdown.agents.image_ocr import effective_figure_model
+
         cache = OcrCache(
             output_dir / ".2markdown-figure-cache",
             backend="figure",
@@ -750,6 +871,8 @@ def _convert_one(
     planned_output: Path | None = None,
     timeout_budget: float | None = None,
     file_index: int | None = None,
+    protect_edits: bool = False,
+    previous_output: str | None = None,
 ) -> tuple[str, int]:
     _cancelled(cancel)
     ocr.begin_engine_record()
@@ -832,8 +955,6 @@ def _convert_one(
         body = f"{_incomplete_banner(source_path, timeout_budget)}\n{markdown}"
     content = (
         build_frontmatter(
-        from twomarkdown.agents.image_ocr import effective_figure_model
-
             source_path,
             input_dir,
             body,
@@ -843,10 +964,20 @@ def _convert_one(
         )
         + body
     )
+    # Saved by someone while this file was converting.
+    if protect_edits and output_md.is_file():
+        if file_checksum(output_md) != previous_output:
+            raise OutputEditedError(f"{output_md.name} was edited; not overwritten")
     output_md.parent.mkdir(parents=True, exist_ok=True)
     output_md.write_text(content, encoding="utf-8")
     if interrupted:
-        raise ConversionError(f"cancelled; partial output written to {output_md.name}")
+        # A timed-out file was already recorded, before this write happened.
+        Manifest(output_dir / ".2markdown-manifest.json").note_output(
+            source_path, output_md
+        )
+        raise PartialOutputError(
+            f"cancelled; partial output written to {output_md.name}"
+        )
     _write_chunks(output_md, markdown)
     return str(output_md), len(markdown)
 
@@ -920,6 +1051,8 @@ def process_batch(
     dry_run: bool = False,
     cancel: threading.Event | None = None,
     file_index_offset: int = 0,
+    planned_outputs: dict[Path, Path] | None = None,
+    protect_edits: bool = False,
 ) -> BatchResult:
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
@@ -981,6 +1114,20 @@ def process_batch(
         # One source per output file: "X.pages" and "X.pdf" would otherwise both
         # write "X.md" and the later worker would silently discard the earlier.
         planned = plan_output_paths(files, input_dir, output_dir)
+        if protect_edits:
+            planned = keep_recorded_outputs(planned, manifest, input_dir, output_dir)
+        # A caller converting one file per call planned over its whole list;
+        # re-planning from this subset would reuse a same-stem file's name.
+        for source, target in (planned_outputs or {}).items():
+            if source.resolve() in planned:
+                planned[source.resolve()] = target
+
+        # Taken before converting: a source changed mid-conversion must still
+        # look changed to the next run.
+        checksums: dict[Path, str | None] = {}
+        edited_meanwhile: set[Path] = set()
+        partial_written: set[Path] = set()
+        previous_outputs: dict[Path, str | None] = {}
 
         file_budget: dict[Path, float] = {}
         file_pages: dict[Path, int] = {}
@@ -1006,6 +1153,15 @@ def process_batch(
                 if verbose:
                     logger.info("Skipped (up to date): %s", source_path)
                 continue
+            if protect_edits and is_user_edited(manifest, source_path, output_md):
+                logger.warning("Edited by hand, not overwriting: %s", output_md)
+                result.skipped += 1
+                result.kept_paths.append(str(source_path))
+                continue
+            checksums[source_path] = checksum
+            previous_outputs[source_path] = (
+                file_checksum(output_md) if output_md.is_file() else None
+            )
             work.append(source_path)
 
         # Cost the batch before running it: the cheap PyMuPDF pass that finds
@@ -1072,6 +1228,8 @@ def process_batch(
                     show_progress=use_progress and workers == 1,
                     cancel=cancel,
                     file_index=job_index,
+                    protect_edits=protect_edits,
+                    previous_output=previous_outputs.get(source_path),
                 )
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 # Set inside `_convert_one` (same thread) whenever an LLM-backed
@@ -1090,6 +1248,10 @@ def process_batch(
                     )
                 return source_path, status, duration_ms, chars, soft_reason
             except Exception as exc:
+                if isinstance(exc, OutputEditedError):
+                    edited_meanwhile.add(source_path)
+                elif isinstance(exc, PartialOutputError):
+                    partial_written.add(source_path)
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 # A cancel token set for *this* file (server/jobs.py's per-file
                 # `file_cancel`, forwarded here as `cancel`) is not a real
@@ -1118,11 +1280,18 @@ def process_batch(
             if source_path in consumed:
                 return
             consumed.add(source_path)
-            checksum = file_checksum(source_path)
+            if source_path in edited_meanwhile:
+                # Record nothing: the old checksum keeps marking it as edited.
+                logger.warning("Edited while converting, kept: %s", source_path)
+                result.skipped += 1
+                result.kept_paths.append(str(source_path))
+                return
+            checksum = checksums.get(source_path)
             output_md = planned.get(
                 source_path,
                 _mirror_output_path(source_path, input_dir, output_dir),
             )
+            written = file_checksum(output_md) if output_md.is_file() else None
             if status in ("ok", "warn"):
                 # The manifest only knows "ok"/"failed"/"skipped" (batch.manifest
                 # has no warn concept — the file really did convert, on disk it
@@ -1136,6 +1305,7 @@ def process_batch(
                     checksum=checksum,
                     duration_ms=duration_ms,
                     char_count=chars,
+                    output_checksum=written,
                 )
                 result.converted += 1
                 if status == "warn":
@@ -1153,9 +1323,12 @@ def process_batch(
                 tqdm.write(f"Failed to convert {source_path}: {error}")
             else:
                 logger.warning("Failed to convert %s: %s", source_path, error)
+            partial = source_path in partial_written
             manifest.record(
                 source_path,
                 status="failed",
+                output=output_md if partial else None,
+                output_checksum=written if partial else None,
                 error=error,
                 ocr_backend=backend,
                 checksum=checksum,

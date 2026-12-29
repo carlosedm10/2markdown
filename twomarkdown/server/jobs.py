@@ -43,7 +43,12 @@ from typing import Any
 import fitz
 
 from twomarkdown.batch import events, gpu_memory
-from twomarkdown.batch.processor import plan_output_paths, process_batch
+from twomarkdown.batch.manifest import Manifest, file_checksum
+from twomarkdown.batch.processor import (
+    pending_sources,
+    plan_job_outputs,
+    process_batch,
+)
 from twomarkdown.batch.walker import discover_files, discover_selection
 from twomarkdown.config import (
     DEFAULT_INCLUDE_EXTENSIONS,
@@ -155,13 +160,6 @@ class _Runtime:
     pause_event: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     usd_so_far: float = 0.0
-    # `{file_index: {page numbers}}` a user has saved an edit to (via `PUT
-    # .../pages/{n}`) since that page was last converted — `write_page` adds
-    # to this, `retry` consults it (see N10) and clears it for whatever it
-    # just re-read. A restart loses it same as everything else in `_Runtime`;
-    # fine here too, since a restart also loses the running job it would be
-    # protecting mid-review.
-    edited_pages: dict[int, set[int]] = field(default_factory=dict)
     # The background thread running `_run_job` for this job — kept so
     # `shutdown()` can cancel and join it instead of leaving it running past
     # the server process (or a test) that started it. A daemon thread still
@@ -200,6 +198,8 @@ class _Runtime:
     # reveal a finished file) is known immediately at job creation, not only
     # once that file has actually converted.
     planned_outputs: dict[Path, Path] = field(default_factory=dict)
+    # A watched-folder run: convert only what changed and leave edited outputs.
+    incremental: bool = False
 
 
 _jobs: dict[str, _Runtime] = {}
@@ -581,10 +581,14 @@ def _run_job(job_id: str) -> None:
                         rt.input_root,
                         Path(job.output),
                         only_files=[path],
-                        skip_existing=False,
+                        skip_existing=rt.incremental,
                         cancel=file_cancel,
                         file_index_offset=index,
+                        planned_outputs=rt.planned_outputs,
+                        protect_edits=rt.incremental,
                     )
+                    if result.converted:
+                        _clear_edited(_output_path_for(rt, index))
                     seconds = time.perf_counter() - file_started
                     was_cancelled = (
                         file_cancel.is_set() or index in rt.file_cancel_requested
@@ -611,6 +615,10 @@ def _run_job(job_id: str) -> None:
                             job.files[index].reason or "conversion failed"
                         )
                         job.failed += 1
+                    elif result.kept_paths:
+                        job.files[index].status = "warn"
+                        job.files[index].reason = "editado a mano: no se sobrescribe"
+                        job.warn += 1
                     elif result.warn:
                         # The sink's `file_done` handler above already filled
                         # in `.reason` with what was actually skipped.
@@ -687,7 +695,14 @@ def create_job(
     mode: str,
     preset_id: str | None = None,
     paths: list[str] | None = None,
-) -> Job:
+    only_changed: bool = False,
+) -> Job | None:
+    """Queue a job and start its thread.
+
+    ``only_changed`` (watched folders) converts only new or changed sources,
+    never over a hand-edited output, and returns ``None`` when there is nothing
+    to do.
+    """
     output_dir = Path(output).expanduser()
     if not output_dir.is_absolute():
         raise ValueError(
@@ -704,7 +719,13 @@ def create_job(
     # markdown land" (`_output_path_for`: retry, page read/write, asset/
     # original resolution) never waits for that file to actually finish
     # converting.
-    planned = plan_output_paths(files, input_root, output_dir)
+    if only_changed:
+        backend = "tesseract" if pipeline.ocr_model == "tesseract" else "ollama"
+        files, planned = pending_sources(files, input_root, output_dir, backend=backend)
+        if not files:
+            return None
+    else:
+        _members, planned = plan_job_outputs(files, input_root, output_dir)
 
     job_id = str(uuid.uuid4())
     job = Job(
@@ -733,7 +754,13 @@ def create_job(
             for i, p in enumerate(files)
         ],
     )
-    rt = _Runtime(job=job, input_root=input_root, files=files, planned_outputs=planned)
+    rt = _Runtime(
+        job=job,
+        input_root=input_root,
+        files=files,
+        planned_outputs=planned,
+        incremental=only_changed,
+    )
     with _jobs_lock:
         _jobs[job_id] = rt
 
@@ -741,6 +768,12 @@ def create_job(
     rt.thread = thread
     thread.start()
     return job
+
+
+def job_thread(job_id: str) -> threading.Thread | None:
+    """The thread converting this job, for a caller that must wait for it."""
+    rt = _jobs.get(job_id)
+    return rt.thread if rt is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -859,7 +892,16 @@ def _rehydrate_runtime(job_id: str) -> _Runtime | None:
     else:
         input_root = Path(job.output)
     files = [Path(f.path) for f in job.files]
-    planned = {Path(f.path): Path(f.output_path) for f in job.files if f.output_path}
+    output_dir = Path(job.output)
+    _members, planned = plan_job_outputs(
+        files,
+        input_root,
+        output_dir,
+        manifest=Manifest(output_dir / ".2markdown-manifest.json"),
+    )
+    planned.update(
+        {Path(f.path): Path(f.output_path) for f in job.files if f.output_path}
+    )
     rt = _Runtime(job=job, input_root=input_root, files=files, planned_outputs=planned)
     with _jobs_lock:
         rt = _jobs.setdefault(job_id, rt)
@@ -1021,16 +1063,66 @@ _FIGURE_HEADING_RE = re.compile(r"^### Figura \d+\.\d+\s*$", re.MULTILINE)
 # figure blocks were spliced back, so a saved edit anywhere else in the page —
 # before the OCR heading, or after the figures — was silently dropped).
 _OCR_HEADING_RE = re.compile(r"^### OCR\s*$", re.MULTILINE)
-# Where the old OCR body ends and the preserved tail begins: the next
-# structural heading a later pipeline stage (or a saved edit sitting after
-# one) puts after the OCR heading — a figure block, a table block, or
-# another `### `/`## ` section. Deliberately not "any '#'" — OCR/review text
-# is prose the model can render with a literal leading '#' too (a heading it
-# saw on the scanned page), and that must stay part of the regenerated OCR
-# body, not get reclassified as the preserved tail.
-_NEXT_HEADING_RE = re.compile(
-    r"^(?:### Figura \d+\.\d+|### Table\b|#{2,3} )\s*$", re.MULTILINE
+# Where the old OCR body ends and the preserved tail begins: the blocks later
+# pipeline stages append after a page's text. Named one by one rather than "any
+# '#'": OCR text may itself contain headings the model saw on the scanned page.
+_TAIL_HEADING_RE = re.compile(
+    r"^(?:### Figura \d+\.\d+|### Table \(page \d+\)"
+    r"|## Embedded images|## Document \(MarkItDown\))[ \t]*$",
+    re.MULTILINE,
 )
+
+
+_edits_lock = threading.Lock()
+
+
+def _load_edits() -> dict[str, list[int]]:
+    """`{output path: [page numbers]}` saved by hand since last converted.
+
+    On disk, beside the job history, so the guard in `retry()` outlives a
+    restart; keyed by output so every job writing that file shares it.
+    """
+    try:
+        data = json.loads((HISTORY_DIR / "edited_pages.json").read_text("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.warning("Bad edited_pages.json, ignoring: %s", exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_edits(data: dict[str, list[int]]) -> None:
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    (HISTORY_DIR / "edited_pages.json").write_text(json.dumps(data), "utf-8")
+
+
+def _edited_pages(output_path: Path | None) -> set[int]:
+    with _edits_lock:
+        return set(_load_edits().get(str(output_path), []))
+
+
+def _mark_edited(output_path: Path, page: int) -> None:
+    with _edits_lock:
+        data = _load_edits()
+        key = str(output_path)
+        data[key] = sorted({*data.get(key, []), page})
+        _save_edits(data)
+
+
+def _clear_edited(output_path: Path | None, page: int | None = None) -> None:
+    """Forget the edits of one page, or of the whole file."""
+    with _edits_lock:
+        data = _load_edits()
+        key = str(output_path)
+        if key not in data:
+            return
+        left = [] if page is None else [p for p in data[key] if p != page]
+        if left:
+            data[key] = left
+        else:
+            del data[key]
+        _save_edits(data)
 
 
 def _output_path_for(rt: _Runtime, file_index: int) -> Path | None:
@@ -1126,19 +1218,26 @@ def resolve_asset_path(job_id: str, file_index: int, name: str) -> Path:
 
 
 def write_page(job_id: str, file_index: int, page: int, markdown: str) -> str:
-    """Splice an edited page slice back into its file; return the new slice.
+    """Save a user's edit of one page; return the new slice.
+
+    The page is remembered as edited (see `_load_edits`), so a later `retry()`
+    does not silently overwrite it (see N10).
+    """
+    rt = _get_runtime(job_id)
+    output_path = _splice_page(rt, file_index, page, markdown)
+    _mark_edited(output_path, page)
+    return markdown
+
+
+def _splice_page(rt: _Runtime, file_index: int, page: int, markdown: str) -> Path:
+    """Put a page slice back into its file; return that file.
 
     The frontmatter's `converted_at`/`char_count` are refreshed to match the
     new body (see `frontmatter.refresh_frontmatter_after_edit`) — otherwise a
     page-level write leaves the file lying about its own content (B5).
-
-    Marks `page` as edited on `rt.edited_pages` — a subsequent `retry()` for
-    this same page checks that before regenerating it from a fresh OCR pass,
-    so a saved edit is never silently overwritten (see N10).
     """
     from twomarkdown.frontmatter import refresh_frontmatter_after_edit
 
-    rt = _get_runtime(job_id)
     output_path = _output_path_for(rt, file_index)
     if output_path is None or not output_path.exists():
         raise FileNotFoundError(f"no output for file {file_index}")
@@ -1148,8 +1247,7 @@ def write_page(job_id: str, file_index: int, page: int, markdown: str) -> str:
         output_path.write_text(
             refresh_frontmatter_after_edit(markdown), encoding="utf-8"
         )
-        rt.edited_pages.setdefault(file_index, set()).add(page)
-        return markdown
+        return output_path
     for i, match in enumerate(matches):
         if int(match.group(1)) != page:
             continue
@@ -1158,8 +1256,7 @@ def write_page(job_id: str, file_index: int, page: int, markdown: str) -> str:
         new_content = current[:start] + markdown.rstrip() + "\n\n" + current[end:]
         new_content = refresh_frontmatter_after_edit(new_content)
         output_path.write_text(new_content, encoding="utf-8")
-        rt.edited_pages.setdefault(file_index, set()).add(page)
-        return markdown
+        return output_path
     raise KeyError(f"page {page} not found in {output_path}")
 
 
@@ -1247,7 +1344,7 @@ def retry(job_id: str, req: JobRetryRequest) -> Job:
     if req.file_index < 0 or req.file_index >= len(rt.files):
         raise IndexError(req.file_index)
 
-    edited = rt.edited_pages.get(req.file_index) or set()
+    edited = _edited_pages(_output_path_for(rt, req.file_index))
     if not req.confirm:
         at_risk = edited if req.page is None else (edited & {req.page})
         if at_risk:
@@ -1281,6 +1378,7 @@ def retry(job_id: str, req: JobRetryRequest) -> Job:
                     only_files=[source],
                     skip_existing=False,
                     file_index_offset=req.file_index,
+                    planned_outputs=rt.planned_outputs,
                 )
                 if result.failed:
                     rt.job.files[req.file_index].status = "failed"
@@ -1294,17 +1392,10 @@ def retry(job_id: str, req: JobRetryRequest) -> Job:
             rt.job.pipeline = pipeline
             _fill_file_facts(rt, req.file_index)
             _recompute_job_totals(rt.job)
-            # This retry just regenerated the page(s) above — any edit
-            # tracked for them is gone now regardless of outcome, so stop
-            # guarding it (see N10). A whole-file retry clears every page.
-            if req.page is None:
-                rt.edited_pages.pop(req.file_index, None)
-            else:
-                edited_now = rt.edited_pages.get(req.file_index)
-                if edited_now is not None:
-                    edited_now.discard(req.page)
-                    if not edited_now:
-                        rt.edited_pages.pop(req.file_index, None)
+            # This retry regenerated what the user had edited: stop guarding it.
+            # A failed whole-file retry wrote nothing, so keep the guard.
+            if req.page is not None or rt.job.files[req.file_index].status != "failed":
+                _clear_edited(_output_path_for(rt, req.file_index), req.page)
         finally:
             events.set_sink(None)
             _ENGINE_LOGGER.removeHandler(log_handler)
@@ -1332,37 +1423,32 @@ def _reject_if_blocked_pipeline(pipeline: Pipeline) -> None:
 
 
 def _existing_page_context(rt: _Runtime, file_index: int, page: int) -> tuple[str, str]:
-    """`(prefix, tail)` around the page's current `### OCR` section.
+    """`(prefix, tail)`: everything on the page except its `### OCR` body.
 
-    `prefix` is everything in the page's current slice before the `### OCR`
-    heading (the `## Page N` heading itself, any native-text chunk
-    `compose_pdf_markdown` placed ahead of the OCR heading, or a line a user
-    added there via `PUT .../pages/{n}`). `tail` is everything from the next
-    heading after the OCR body onward — figure blocks (see
-    `converter.figures`), table blocks, or any other section a saved edit
-    added after the OCR text. Both are handed back to `_retry_single_page`
-    unchanged so a page-level retry — which only re-runs OCR/review, never
-    the rest of the pipeline — regenerates *only* the OCR body and never
-    silently drops what a user saved around it (see N10; this used to only
-    preserve `### Figura …` blocks specifically, so a saved edit anywhere
-    else in the page was lost).
+    A page-level retry only re-runs OCR/review, so both are written back
+    unchanged: the page heading, native text, tables, figures and anything a
+    user added around them (see N10). A page with no `### OCR` heading (native
+    text) keeps all of it, and the new OCR goes before its tables and figures.
 
-    Both empty when the page has no `### OCR` heading yet (e.g. this is the
-    first time this page is ever processed, or the file/page cannot be read
-    yet) — the caller falls back to its own default page heading in that
-    case.
+    Raises `ValueError` for a file without page markers, where "replace this
+    page" would mean replacing the whole document.
     """
     output_path = _output_path_for(rt, file_index)
     if output_path is None or not output_path.exists():
         return "", ""
-    current_slice, _ = _slice_page(output_path.read_text(encoding="utf-8"), page)
+    current_slice, total = _slice_page(output_path.read_text(encoding="utf-8"), page)
+    if total is None:
+        raise ValueError("this file has no page markers; retry the whole file")
     ocr_match = _OCR_HEADING_RE.search(current_slice)
-    if not ocr_match:
-        return "", ""
-    prefix = current_slice[: ocr_match.start()]
-    next_heading = _NEXT_HEADING_RE.search(current_slice, ocr_match.end())
+    next_heading = _TAIL_HEADING_RE.search(
+        current_slice, ocr_match.end() if ocr_match else 0
+    )
     tail = current_slice[next_heading.start() :].rstrip() if next_heading else ""
-    return prefix, tail
+    if ocr_match:
+        return current_slice[: ocr_match.start()], tail
+    end = next_heading.start() if next_heading else len(current_slice)
+    body = current_slice[:end].rstrip()
+    return (f"{body}\n\n" if body else ""), tail
 
 
 def _retry_single_page(rt: _Runtime, file_index: int, page: int) -> None:
@@ -1439,8 +1525,17 @@ def _retry_single_page(rt: _Runtime, file_index: int, page: int) -> None:
             force_llm=force_llm,
         ).strip()
 
+    if not text:
+        events.end_file(
+            file_index,
+            "warn",
+            time.perf_counter() - started,
+            reason="la relectura no devolvió texto: se conserva la página",
+        )
+        return
+
     changes: list[dict[str, Any]] = []
-    if text and review_enabled():
+    if review_enabled():
         reviewed, change_lines = review_page(text)
         if change_lines:
             changes = describe_changes_structured(text, reviewed)
@@ -1460,7 +1555,19 @@ def _retry_single_page(rt: _Runtime, file_index: int, page: int) -> None:
     if tail:
         new_page = f"{new_page}\n\n{tail}"
 
-    write_page(rt.job.job_id, file_index, page, new_page)
+    # A sync may keep updating this file only if nobody had edited it by hand.
+    output_path = _output_path_for(rt, file_index)
+    manifest = Manifest(Path(rt.job.output) / ".2markdown-manifest.json")
+    record = manifest.records.get(str(source.resolve()))
+    pristine = (
+        record is not None
+        and output_path is not None
+        and output_path.is_file()
+        and record.output_checksum == file_checksum(output_path)
+    )
+    _splice_page(rt, file_index, page, new_page)
+    if pristine:
+        manifest.note_output(source, output_path)
     events.page_done(
         file_index,
         page,
