@@ -383,8 +383,14 @@ export default function Convert() {
   }
 
   async function pickPaths(kind: "file" | "folder") {
-    const r = await api.pickPaths(kind);
-    if (r.paths.length > 0) addPendingPaths(r.paths);
+    setInspectError(null);
+    try {
+      const r = await api.pickPaths(kind);
+      if (r.paths.length > 0) addPendingPaths(r.paths);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      setInspectError(`No se pudo abrir el selector (${reason}). Pega la ruta abajo.`);
+    }
   }
 
   function editPreset() {

@@ -37,6 +37,13 @@ logger = logging.getLogger(__name__)
 _local = threading.local()
 
 
+def reset_agents() -> None:
+    """Drop every thread's cached reviewers, which hold the API key they were
+    built with."""
+    global _local
+    _local = threading.local()
+
+
 class PageReview(BaseModel):
     """A proofread transcription, and what the reviewer says it changed."""
 
@@ -53,7 +60,8 @@ def review_enabled() -> bool:
 
 def _agent() -> Agent[None, PageReview]:
     """Reviewer for the calling thread, built like every other agent here."""
-    agent = getattr(_local, "agent", None)
+    local = _local  # reset_agents() may swap it while we build
+    agent = getattr(local, "agent", None)
     if agent is None:
         from pydantic_ai.models import infer_model
 
@@ -76,7 +84,7 @@ def _agent() -> Agent[None, PageReview]:
             # audited, and its output cannot be told from noise.
             model_settings={"temperature": 0.0, "max_tokens": 4096},
         )
-        _local.agent = agent
+        local.agent = agent
     return agent
 
 
@@ -282,7 +290,8 @@ class MathFormatOutput(BaseModel):
 
 def _math_agent() -> Agent[None, MathFormatOutput]:
     """Math-formatting reviewer for the calling thread. Same model, own prompt."""
-    agent = getattr(_local, "math_agent", None)
+    local = _local  # reset_agents() may swap it while we build
+    agent = getattr(local, "math_agent", None)
     if agent is None:
         from pydantic_ai.models import infer_model
 
@@ -297,7 +306,7 @@ def _math_agent() -> Agent[None, MathFormatOutput]:
             output_type=PromptedOutput(MathFormatOutput),
             model_settings={"temperature": 0.0, "max_tokens": 4096},
         )
-        _local.math_agent = agent
+        local.math_agent = agent
     return agent
 
 
